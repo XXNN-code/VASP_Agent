@@ -143,6 +143,63 @@ python main.py --dir runs/mytask --prompt "Check the OSZICAR of the last run and
 
 Model endpoint configuration (`.env`) is identical for both modes.
 
+### HPC: code on `home`, computation on `scratch`
+
+On a cluster the checkout usually has to live on a small, backed-up, quota-limited
+home filesystem, while the VASP calculation must run on scratch. The agent therefore
+separates two paths that used to be the same:
+
+| Concept | Meaning | Example |
+| --- | --- | --- |
+| **Code root** | The checkout: `main.py`, `.env`, `.claude/skills`, POTCAR library, `runs/` for trajectory digests | `/home/you/VASP_Agent` |
+| **Session workspace** | The SDK `cwd`: every VASP input/output file, per-case subdirectory, job script and session log | `/scratch/MXene/SAC-MXene` |
+
+Launch the agent **from inside the compute directory**, pointing `--dir` at it:
+
+```bash
+cd /scratch/MXene/SAC-MXene
+python /home/you/VASP_Agent/main.py --dir .
+# equivalently: python /home/you/VASP_Agent/main.py --dir "$PWD"
+```
+
+`--dir .` and `--dir "$PWD"` are equivalent; a bare name such as `--dir mytask` still
+means `<code root>/runs/mytask` (legacy behavior). `.env` is always read from the code
+root, so it does not need to be copied to scratch.
+
+What the startup step does, and why each part matters:
+
+1. **`cwd` stays at the workspace.** All relative paths the agent writes (`INCAR`,
+   `OUTCAR`, `configs/...`, `--dirs case1`) land on scratch, leaving home quota untouched.
+2. **Skills are linked into the workspace.** Claude Code discovers *project* skills by
+   walking up from the session `cwd` to the repository root; from `/scratch/...` that walk
+   finds nothing, and the `Skill` tool would fail even though the skill names are listed in
+   the system prompt. At startup `configure_runtime()` creates
+   `<workspace>/.claude/skills -> <code root>/.claude/skills`, so `run-vasp`,
+   `workflow-relax`, … resolve as ordinary project skills. The banner reports what happened:
+
+   ```text
+   [runtime] code root: /home/you/VASP_Agent
+   [runtime] workspace: /scratch/MXene/SAC-MXene  (exported as VASP_AGENT_WORKSPACE)
+   [runtime] skills: skills linked into the workspace: /scratch/MXene/SAC-MXene/.claude/skills -> /home/you/VASP_Agent/.claude/skills
+   ```
+
+   Exactly one discovery mechanism is used. Creating the link *and* passing
+   `add_dirs=[code_root]` would register each skill twice, and the `--add-dir` copy is
+   renamed to `<dir>:<run-vasp>`, breaking every bare skill name in the catalog. If the
+   link cannot be created (read-only workspace), the code falls back to `add_dirs`
+   automatically; `--no-skill-link` forces that path (requires Claude Code ≥ 2.1.257).
+3. **The prompt forbids `cd`-ing to the code root for computational commands.** Skill
+   scripts are invoked by absolute path (`python "<code root>/.claude/skills/run-vasp/scripts/vasp_runner.py" --dirs "<workspace>/pbe_scf"`)
+   while the shell stays in the workspace — otherwise `--dirs pbe_scf` would create the run
+   directories inside the checkout.
+4. **`VASP_AGENT_WORKSPACE`** is exported to every child process, so ad-hoc scripts and
+   runners can locate the compute directory without relying on the shell `cwd`.
+
+Session artifacts (`log.jsonl`, `conversation_turns.jsonl`, `.skill_coverage.json`,
+`claude_stderr.log`, `.vasp_run_state.json`) are written **into the workspace**. That keeps
+run data next to the calculation, but it also means scratch cleanup removes the previous
+session's resume history — the SDK transcript itself still lives under `~/.claude/projects/`.
+
 ### Claude Code CLI resolution (fork addition)
 
 At startup the agent looks for a system-wide `claude` binary first, installs one

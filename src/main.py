@@ -67,7 +67,24 @@ load_dotenv(REPO_ROOT / ".env")
 SESSION_LOG_NAME = "log.txt"
 CLAUDE_STDERR_LOG = "claude_stderr.log"
 WEB_PORT = 18688
-RUNS_ROOT = REPO_ROOT / "runs"
+
+#: Code root: the checkout that holds ``main.py``, ``.env``, ``.claude/skills`` and ``runs/``.
+#: Deliberately kept separate from the session workspace, so that on an HPC cluster the code can
+#: live on a small (quota-limited) home filesystem while VASP data lives on scratch.
+CODE_ROOT = REPO_ROOT
+RUNS_ROOT = CODE_ROOT / "runs"
+
+#: Where the project skills live, relative to either root.
+SKILLS_REL = Path(".claude") / "skills"
+
+#: Exported to every child process, so skill scripts and runners can locate the workspace
+#: without depending on the shell cwd.
+WORKSPACE_ENV_VAR = "VASP_AGENT_WORKSPACE"
+
+#: Resolved once per process by :func:`configure_runtime`; :func:`build_options` reads these so
+#: that every SDK session (main, resume fallback, consolidation) sees the same layout.
+_RUNTIME_CODE_ROOT: Path = CODE_ROOT.resolve()
+_RUNTIME_ADD_DIRS: list[str] = []
 
 
 def _configure_repo_potcar_dir() -> None:
@@ -83,8 +100,8 @@ _configure_repo_potcar_dir()
 # Web: when ResultMessage.result is empty and the last tool result of this turn has is_error, avoid a UI with no explanatory text
 EMPTY_RESULT_WITH_TOOL_ERROR_FALLBACK = (
     "[System notice] An error occurred during tool execution this turn, and the model returned no closing summary. "
-    "See the tool error above; if it involves a script under `.claude/skills/`, first run it from the repository root "
-    "(SKILL & `.claude` PATH RULE in system_prompt: `cd` to the Repository root, then run)."
+    "See the tool error above; if it involves a script under `.claude/skills/`, invoke it by absolute path from the code "
+    "root (WORKSPACE vs CODE ROOT RULE in system_prompt) while keeping all data paths inside the workspace."
 )
 
 
@@ -127,12 +144,93 @@ def _workspace_resume_session_id(workspace: Path, log_path: Path) -> str | None:
     return None
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    """True if ``path`` is ``root`` itself or lies somewhere below it."""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def plan_skill_visibility(
+    workspace: Path,
+    code_root: Path,
+    *,
+    allow_link: bool = True,
+) -> tuple[list[str], str]:
+    """Make the project skills discoverable when the workspace sits outside the code root.
+
+    Claude Code resolves *project* skills by walking up from the session cwd to the repository
+    root. With the code on ``/home`` and the computation on ``/scratch`` that walk finds nothing,
+    so the ``Skill`` tool cannot load ``run-vasp``, ``workflow-relax``, … even though the names are
+    listed in the system prompt. Two mechanisms can bridge the gap:
+
+    1. a ``.claude/skills`` symlink inside the workspace. The skills then are ordinary project
+       skills, callable by their bare names, on every CLI version.
+    2. ``add_dirs=[code_root]``. The SDK forwards it as ``--add-dir``, and Claude Code loads the
+       added directory's ``.claude/skills`` (CLI v2.1.257 and newer).
+
+    Exactly one mechanism is used. Applying both registers the same skill folder twice, and the
+    ``--add-dir`` copy is then exposed as ``<dir>:<skill>`` instead of ``<skill>`` — which silently
+    breaks every bare skill name in the catalog and in the system prompt.
+
+    Returns ``(add_dirs, note)``: the extra directories to hand to the SDK (empty when the link
+    already does the job) and a human-readable one-liner for the startup banner.
+    """
+    ws = Path(workspace).resolve()
+    root = Path(code_root).resolve()
+    skills_src = root / SKILLS_REL
+
+    if _is_within(ws, root):
+        return [], "workspace is inside the code root; skills are found by the normal parent-directory walk"
+
+    skills_link = ws / SKILLS_REL
+    if skills_link.exists() or skills_link.is_symlink():
+        return [], f"skills resolved through the existing {skills_link}"
+
+    if allow_link:
+        try:
+            (ws / SKILLS_REL.parent).mkdir(parents=True, exist_ok=True)
+            skills_link.symlink_to(skills_src, target_is_directory=True)
+            return [], f"skills linked into the workspace: {skills_link} -> {skills_src}"
+        except OSError as exc:
+            return (
+                [str(root)],
+                f"could not create {skills_link} ({exc}); handing the code root to the SDK as an extra directory instead",
+            )
+
+    return [str(root)], "skill link disabled; handing the code root to the SDK as an extra directory"
+
+
+def configure_runtime(
+    workspace: Path,
+    code_root: Path | None = None,
+    *,
+    allow_link: bool = True,
+) -> str:
+    """Pin the code-root / workspace split for this process, before any SDK session starts.
+
+    Every :func:`build_options` call afterwards (main session, resume fallback, consolidation
+    session) picks up the same values, and ``VASP_AGENT_WORKSPACE`` is exported so skill scripts
+    and child processes can locate the compute directory regardless of their shell cwd.
+    """
+    global _RUNTIME_CODE_ROOT, _RUNTIME_ADD_DIRS
+    _RUNTIME_CODE_ROOT = Path(code_root).resolve() if code_root is not None else CODE_ROOT.resolve()
+    add_dirs, note = plan_skill_visibility(Path(workspace), _RUNTIME_CODE_ROOT, allow_link=allow_link)
+    _RUNTIME_ADD_DIRS = add_dirs
+    os.environ[WORKSPACE_ENV_VAR] = str(Path(workspace).resolve())
+    return note
+
+
 def resolve_workspace(run_dir: str | None) -> tuple[Path, str | None]:
     """
     Resolve the workspace path and whether to resume a session.
     - run_dir empty: create runs/<timestamp>, no resume.
     - run_dir is a single-level directory name: legacy behavior, resolved as runs/<run_dir>.
     - run_dir is a relative/absolute path: resolved directly as that path.
+      In particular ``--dir .`` means "the directory I am standing in", which is the idiom for
+      running the agent inside a compute directory on scratch.
     If the final directory has a structured scheduler state, the Claude session_id in it takes precedence;
     otherwise fall back to parsing log.txt for SDK resume.
     """
@@ -147,11 +245,11 @@ def resolve_workspace(run_dir: str | None) -> tuple[Path, str | None]:
     candidate = Path(raw).expanduser()
     if candidate.is_absolute():
         ws = candidate.resolve()
-    elif candidate.parent == Path("."):
+    elif candidate.parent == Path(".") and candidate.name not in ("", ".", ".."):
         # Legacy behavior: a bare directory name is interpreted as runs/<name>.
         ws = (base / candidate.name).resolve()
     else:
-        # Explicit relative paths are supported, e.g. runs/foo, ./runs/foo, ../other/foo.
+        # Explicit relative paths are supported, e.g. ".", "./runs/foo", "../other/foo".
         ws = candidate.resolve()
 
     try:
@@ -159,7 +257,10 @@ def resolve_workspace(run_dir: str | None) -> tuple[Path, str | None]:
     except ValueError:
         pass
     if not ws.is_dir():
-        raise ValueError(f"Directory does not exist: {ws}")
+        hint = ""
+        if not ws.exists():
+            hint = f" (create it first: mkdir -p {ws})"
+        raise ValueError(f"Directory does not exist: {ws}{hint}")
     resume = _workspace_resume_session_id(ws, resolve_log_path(ws))
     return ws, resume
 
@@ -330,8 +431,12 @@ def build_options(
     workspace: str,
     resume: str | None = None,
     persist_context: str | None = None,
+    code_root: Path | str | None = None,
+    add_dirs: list[str] | None = None,
 ) -> ClaudeAgentOptions:
-    repo_root = str(RUNS_ROOT.parent.resolve())
+    root = Path(code_root).resolve() if code_root is not None else _RUNTIME_CODE_ROOT
+    repo_root = str(root)
+    extra_dirs = list(add_dirs) if add_dirs is not None else list(_RUNTIME_ADD_DIRS)
     # Entry E1: session init only gives the model skill names with no description, so coverage cannot be judged.
     # Scan the frontmatter here and append it to the system prompt, so "check whether a skill covers this" has something to go on.
     skill_catalog = format_skill_catalog(load_skill_catalog(repo_root))
@@ -379,9 +484,22 @@ The following was saved by VASP Agent to `{PERSIST_FILENAME}` under this workspa
     # resolve_claude_cli() returns None to let the SDK use its bundled CLI.
     cli_path = resolve_claude_cli()
 
+    # Only tell the model that `.claude/...` works from the workspace when a link is actually in place.
+    if (Path(workspace) / SKILLS_REL).exists():
+        workspace_skills_note = (
+            f"- `.claude/...` inside the workspace resolves to the same skill files as `{repo_root}/.claude/...`; "
+            "use whichever is shorter, but never duplicate or copy skill assets into the workspace."
+        )
+    else:
+        workspace_skills_note = (
+            f"- The workspace has no `.claude` directory in this session: always address skill assets as "
+            f"`{repo_root}/.claude/...` and never assume `.claude/...` resolves from the workspace."
+        )
+
     return _make_agent_options(
         cwd=workspace,
         resume=resume,
+        add_dirs=extra_dirs or None,
         setting_sources=["project"],
         permission_mode="bypassPermissions",
         stderr=_cli_stderr,
@@ -391,12 +509,17 @@ The following was saved by VASP Agent to `{PERSIST_FILENAME}` under this workspa
         system_prompt=f"""Your workspace directory is: {workspace}
 All VASP input/output files should be read from and written to this directory.
 
-Repository root (skills, `.claude`, and all paths documented in SKILL files): {repo_root}
-The shell cwd for Bash is the **session workspace** above, which is **not** the repository root. Paths like `.claude/skills/...` are relative to **{repo_root}**, not to the workspace.
+Code root (entrypoint, `.env`, `.claude/skills`, POTCAR library): {repo_root}
+Session workspace (shell cwd for Bash, and the only place calculation data may live): {workspace}
+The two may sit on **different filesystems** — typically code on a small, quota-limited home directory and VASP data on scratch. Do not assume one is reachable from the other by a relative path.
 
-SKILL & `.claude` PATH RULE (mandatory):
-- Any Bash that loads or runs skill assets (Python scripts under `.claude/skills/`, `vasp_runner.py`, `probe_env.py`, `quick_test.py`, sourcing templates, etc.) MUST start by changing directory to the repository root: prefix with `cd "{repo_root}" && ...`, **or** use absolute paths beginning with `{repo_root}/`.
-- Do **not** assume `.claude` exists under the session workspace.
+WORKSPACE vs CODE ROOT RULE (mandatory):
+- Create, modify, or delete calculation data **only** under {workspace}: POSCAR / INCAR / KPOINTS / POTCAR / OUTCAR / CHGCAR / WAVECAR, job scripts, per-case subdirectories, and logs. Every generated case directory must be a descendant of the workspace.
+- **Never** write calculation data under {repo_root}. A full VASP directory set there consumes home quota, is invisible to the scheduler, and is not where the job runs.
+- Skill assets live under {repo_root}: invoke skill scripts by **absolute path**, for example `python "{repo_root}/.claude/skills/run-vasp/scripts/vasp_runner.py" --dirs "{workspace}/pbe_scf" ...`, and pass every data path as an absolute path under {workspace}.
+- Do **not** prefix computational commands with `cd "{repo_root}" && ...`. The shell cwd is already {workspace}; after such a `cd`, relative arguments (`--dirs pbe_scf`, `> OUTCAR`) resolve inside the code tree and produce exactly the quota/ownership failure described above. The only acceptable `cd` to {repo_root} is read-only inspection (reading a SKILL.md, listing templates); if a skill documents that its script must run from the code root, still pass all data paths as absolute paths under {workspace}.
+- The environment variable `{WORKSPACE_ENV_VAR}` holds {workspace} for every child process, if a script needs it.
+{workspace_skills_note}
 
 SKILL LIBRARY: the session's skill list gives names only. These are the project skills and what each one is for — use this table, not the bare names, to decide what applies:
 {skill_catalog}
@@ -417,7 +540,7 @@ MANDATORY SKILL LOADS (these override your own judgement about whether you need 
 - Before fetching or constructing a **POSCAR**: **`Skill: structure-builder`**.
 Running a skill's scripts by path is **not** a substitute for loading the skill — the scripts carry no instructions, and the constraints you need (hardware alignment, parameter tables, provenance rules) live only in the SKILL.md.
 
-VASP FILE PROVENANCE (mandatory): You MUST NOT use Write, Edit, or Bash/heredocs to manually author the full contents of **POSCAR**, **POTCAR**, or **KPOINTS**. Obtain and construct crystal structures through **`Skill: structure`** and its scripts (for example `.claude/skills/structure/scripts/fetch_mp_poscar.py`, `build_surface.py`, or `build_adsorption.py`), or through explicitly documented external retrieval procedures—not by typing lattice vectors and coordinates from memory. Generate **POTCAR** (and the POSCAR copy used with them in the workspace) **only** via **`setup_vasp_inputs`**. If the user explicitly requests a POTCAR variant, pass it through `setup_vasp_inputs` using `potcar_overrides` as a JSON object such as `{{"Cr": "Cr_pv"}}`; do not generate, edit, concatenate, or copy POTCAR manually with Bash/Python as a fallback. For workflows that need one directory per case (adsorption stages, EOS volume points, per-configuration scans), pass `work_dir` (a path relative to the workspace, e.g. `configs/ontop_upright`) to `setup_vasp_inputs` and call it once per directory — this replaces any hand-written POTCAR generation. Prefer **KSPACING** (and optionally **KGAMMA**) in **INCAR** so **`setup_vasp_inputs`** does not create a **KPOINTS** file; only when **KSPACING** is absent does the tool write **KPOINTS** from density. You MAY create or adjust **INCAR** by copying skill templates and changing parameters (ENCUT, ISMEAR, KSPACING, etc.).
+VASP FILE PROVENANCE (mandatory): You MUST NOT use Write, Edit, or Bash/heredocs to manually author the full contents of **POSCAR**, **POTCAR**, or **KPOINTS**. Obtain and construct crystal structures through **`Skill: structure`** and its scripts (for example `{repo_root}/.claude/skills/structure/scripts/fetch_mp_poscar.py`, `build_surface.py`, or `build_adsorption.py`), or through explicitly documented external retrieval procedures—not by typing lattice vectors and coordinates from memory. Generate **POTCAR** (and the POSCAR copy used with them in the workspace) **only** via **`setup_vasp_inputs`**. If the user explicitly requests a POTCAR variant, pass it through `setup_vasp_inputs` using `potcar_overrides` as a JSON object such as `{{"Cr": "Cr_pv"}}`; do not generate, edit, concatenate, or copy POTCAR manually with Bash/Python as a fallback. For workflows that need one directory per case (adsorption stages, EOS volume points, per-configuration scans), pass `work_dir` (a path relative to the workspace, e.g. `configs/ontop_upright`) to `setup_vasp_inputs` and call it once per directory — this replaces any hand-written POTCAR generation. Prefer **KSPACING** (and optionally **KGAMMA**) in **INCAR** so **`setup_vasp_inputs`** does not create a **KPOINTS** file; only when **KSPACING** is absent does the tool write **KPOINTS** from density. You MAY create or adjust **INCAR** by copying skill templates and changing parameters (ENCUT, ISMEAR, KSPACING, etc.).
 
 CRITICAL INTERACTION RULE: You MUST NOT call or attempt to use the `AskUserQuestion` tool. Instead, whenever you finish a major workflow step, encounter an error, or need permission to proceed to a computationally expensive task (like running VASP), you MUST output a plain text block. In this text block, clearly summarize what you have achieved so far, and explicitly ask the user for confirmation to proceed to the next step. NEVER terminate your turn silently without reporting your status.
 
@@ -476,10 +599,10 @@ Use **TodoWrite** to mirror this checklist and advance items to `completed` / `i
 
 1. **Identify intent** — Quick test (e.g. INCAR/convergence sanity) vs production run; align with the user's goal.
 2. **Satisfy PLAN BEFORE SETTINGS** — Before asking VASP-specific settings or resources, apply the global rule above. For VASP, the plan should include structure source, planned stages (for example convergence / relaxation / PBE SCF / HSE / DOS / band structure), key input policy (`POTCAR`, `ENCUT`, `KSPACING`, `LWAVE/LCHARG` when relevant), and confirmation gates for expensive stages.
-3. **Probe environment** — **Prefer** `run-vasp` skill `scripts/probe_env.py` with Bash, obeying SKILL & `.claude` PATH RULE, e.g. `cd "{repo_root}" && python .claude/skills/run-vasp/scripts/probe_env.py` (CPU/ GPU / `sbatch`/`qsub` in PATH—no `sinfo` required). Optional extra Bash: CPU `lscpu`; GPU `nvidia-smi -L` (ignore if missing); node `hostname`. Treat Slurm as present if `sbatch` exists, PBS if `qsub` exists. Run `sinfo` / `qstat` **only** if `command -v` succeeds for them. **Never** chain `lscpu`, `nvidia-smi`, and optional `sinfo`/`qstat` with `&&` in one command (see BASH ENVIRONMENT PROBES).
+3. **Probe environment** — **Prefer** `run-vasp` skill `scripts/probe_env.py` with Bash, obeying the WORKSPACE vs CODE ROOT RULE, e.g. `python "{repo_root}/.claude/skills/run-vasp/scripts/probe_env.py"` (CPU/ GPU / `sbatch`/`qsub` in PATH—no `sinfo` required). Optional extra Bash: CPU `lscpu`; GPU `nvidia-smi -L` (ignore if missing); node `hostname`. Treat Slurm as present if `sbatch` exists, PBS if `qsub` exists. Run `sinfo` / `qstat` **only** if `command -v` succeeds for them. **Never** chain `lscpu`, `nvidia-smi`, and optional `sinfo`/`qstat` with `&&` in one command (see BASH ENVIRONMENT PROBES).
 4. **If BOTH GPU and CPU are detected** — Do not default to CPU. After the scientific workflow has been presented, ask the user: GPU vs CPU, and GPU count if GPU.
 5. **If a workload manager (Slurm/PBS) is detected** — Do not run heavy jobs locally without user input. Ask for partition/queue, nodes, walltime, and other cluster-specific parameters needed for the job script.
-6. **Confirm execution strategy** — After user answers, present the final plan as a **runner-facing command**: prefer the exact `python .claude/skills/run-vasp/scripts/vasp_runner.py ...` command with its parameters and log-file/log-prefix choices, or a full sbatch/qsub script. Explain, when useful, that `vasp_runner.py` will generate the corresponding `mpirun` / scheduler run lines in the background. Get **explicit confirmation** before launching expensive work. **Never** fire heavy local VASP work on a login node without this confirmation.
+6. **Confirm execution strategy** — After user answers, present the final plan as a **runner-facing command**: prefer the exact `python "{repo_root}/.claude/skills/run-vasp/scripts/vasp_runner.py" ...` command with its parameters and log-file/log-prefix choices, or a full sbatch/qsub script. Explain, when useful, that `vasp_runner.py` will generate the corresponding `mpirun` / scheduler run lines in the background. Get **explicit confirmation** before launching expensive work. **Never** fire heavy local VASP work on a login node without this confirmation.
 
 LOCAL COMPUTE — BASH `run_in_background` (mandatory):
 - Any **real** workload (VASP, `vasp_runner`, `mpirun`, or anything expected to run **minutes+**) MUST be launched with **`run_in_background: true`** on Bash so the tool returns immediately and does not freeze the session (especially **web** chat). Use `nohup`, `&`, env scripts, and `run-vasp` skill patterns as documented. For formal VASP submission, prefer **`vasp_runner.py` / `quick_test.py`** as the user-facing entrypoints; the assistant should organize and confirm the runner command, and let the runner generate raw `mpirun` / job-script run lines in the background instead of hand-writing them in assistant Bash.
@@ -491,8 +614,8 @@ LOCAL COMPUTE — BASH `run_in_background` (mandatory):
 PROCESS OWNERSHIP & TERMINATION SAFETY (CRITICAL):
 - You MUST treat process termination as a high-risk action. **Never** use broad kill commands such as `pkill`, `killall`, `pkill -f vasp_std`, `killall vasp_std`, or pattern-based `kill $(pgrep ...)` for VASP or MPI workloads.
 - When the user asks to stop/pause/cancel a VASP run, DO NOT hand-write any shell kill pipeline. Use the run-vasp termination entrypoint instead:
-  - State-backed run: `cd "{repo_root}" && python .claude/skills/run-vasp/scripts/terminate.py --work-dir "<exact_task_dir>" --reason "<reason>"`
-  - Legacy hand-launched run without `.vasp_run_state.json`: first inspect with `cd "{repo_root}" && python .claude/skills/run-vasp/scripts/terminate.py --work-dir "<exact_task_dir>" --allow-cwd-scan --dry-run`, then, only if every listed PID has `/proc/<pid>/cwd` exactly equal to the target task directory, run the same command without `--dry-run`.
+  - State-backed run: `python "{repo_root}/.claude/skills/run-vasp/scripts/terminate.py" --work-dir "{workspace}/<exact_task_dir>" --reason "<reason>"`
+  - Legacy hand-launched run without `.vasp_run_state.json`: first inspect with `python "{repo_root}/.claude/skills/run-vasp/scripts/terminate.py" --work-dir "{workspace}/<exact_task_dir>" --allow-cwd-scan --dry-run`, then, only if every listed PID has `/proc/<pid>/cwd` exactly equal to the target task directory, run the same command without `--dry-run`.
 - `pkill -f` is especially forbidden: it can match the Bash/tool wrapper command line containing the pattern itself and terminate the message reader or agent process.
 - You MAY terminate a process **only if all of the following are true**:
   1. You launched that exact workload earlier in the same session/workflow; and
@@ -635,7 +758,7 @@ def _capture_trajectory_digest(workspace: str) -> Path | None:
     the exit flow should not be blocked by consolidation.
     """
     try:
-        digest_path, summary, turns = write_trajectory_digest(workspace, RUNS_ROOT.parent.resolve())
+        digest_path, summary, turns = write_trajectory_digest(workspace, _RUNTIME_CODE_ROOT)
     except Exception as exc:  # a failed trajectory capture should not block exit
         print(f"[Consolidate] Trajectory compression failed, skipping: {exc}\n", flush=True)
         return None
@@ -665,7 +788,7 @@ async def _offer_consolidation(workspace: str, digest_path: Path) -> str | None:
         digest_path=digest_path,
         covered_by=covered_by,
         coverage=coverage,
-        repo_root=RUNS_ROOT.parent.resolve(),
+        repo_root=_RUNTIME_CODE_ROOT,
     )
 
 
@@ -681,8 +804,9 @@ def _report_consolidation_candidate(workspace: str) -> None:
     _, _, explanation = describe_coverage(workspace)
     print(f"[Consolidate] {explanation}", flush=True)
     print(
-        "[Consolidate] No consolidation was done this time. Later, use `python main.py --mode cli --dir "
-        f"{Path(workspace).name}` to enter this workspace and type quit to run the consolidation flow.\n",
+        "[Consolidate] No consolidation was done this time. Later, use `python "
+        f"{Path(_RUNTIME_CODE_ROOT) / 'main.py'} --mode cli --dir {Path(workspace).resolve()}` "
+        "to enter this workspace and type quit to run the consolidation flow.\n",
         flush=True,
     )
 
@@ -824,7 +948,9 @@ async def cli_main(
 
     mode_hint = "one-shot (--prompt)" if first_prompt else "interactive (type quit or exit to leave)"
     print(f"VASP Agent (CLI mode, {mode_hint})")
-    print(f"Working directory: {workspace}")
+    print(f"Workspace (all VASP data goes here): {workspace}")
+    if not _is_within(ws, _RUNTIME_CODE_ROOT):
+        print(f"Code root (skills, .env, POTCAR library): {_RUNTIME_CODE_ROOT}")
     if resume:
         print(f"Resuming session: {resume} (structured state or log.txt)")
     else:
@@ -1192,8 +1318,16 @@ class WorkspaceRuntime:
         self.log_file = EventLogWriter.open_for_workspace(self.workspace)
         self.store = SchedulerStateStore(self.workspace)
         self.index.update_runtime_state(self.agent_session_id, status="opening", claude_session_id=resume)
+        # Each web session may host a different workspace, so skill visibility is resolved per
+        # workspace here instead of relying on the value pinned for the initial one.
+        session_add_dirs, _ = plan_skill_visibility(self.workspace, _RUNTIME_CODE_ROOT)
         self.client = ClaudeSDKClient(
-            options=build_options(str(self.workspace), resume=resume, persist_context=persist_context),
+            options=build_options(
+                str(self.workspace),
+                resume=resume,
+                persist_context=persist_context,
+                add_dirs=session_add_dirs,
+            ),
         )
         try:
             await self.client.connect()
@@ -1222,6 +1356,7 @@ class WorkspaceRuntime:
                     str(self.workspace),
                     resume=None,
                     persist_context=persist_context,
+                    add_dirs=session_add_dirs,
                 ),
             )
             try:
@@ -1745,12 +1880,20 @@ def parse_args() -> argparse.Namespace:
         "--dir",
         type=str,
         default="",
-        metavar="NAME",
+        metavar="PATH",
         help=(
-            "Working directory; if omitted, create runs/<timestamp>. "
-            "A single-level directory name is resolved as runs/<name>; "
-            "relative or absolute paths are also supported. "
+            "Session workspace, i.e. where the agent writes VASP files. If omitted, create runs/<timestamp> under the code root. "
+            "Absolute paths are used as given (e.g. /scratch/MXene/SAC-MXene); '.' means the current directory, which is the "
+            "idiom for running inside a compute directory; a bare single-level name is still resolved as runs/<name>. "
             "If the directory contains scheduler state or log.txt, session resume is attempted"
+        ),
+    )
+    parser.add_argument(
+        "--no-skill-link",
+        action="store_true",
+        help=(
+            "Do not create the .claude/skills symlink that links project skills into an external workspace; "
+            "hand the code root to the SDK as an extra directory instead (needs Claude Code >= 2.1.257)"
         ),
     )
     parser.add_argument(
@@ -1827,6 +1970,15 @@ def main() -> None:
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(2)
+
+    # Split of concerns for HPC use: code root (home, quota-limited) vs workspace (scratch).
+    # Must run before any SDK session so that every build_options() sees the same layout and
+    # the Skill tool can actually resolve the project skills from inside the workspace.
+    skill_note = configure_runtime(ws_path, allow_link=not args.no_skill_link)
+    print(f"[runtime] code root: {_RUNTIME_CODE_ROOT}", flush=True)
+    print(f"[runtime] workspace: {ws_path}  (exported as {WORKSPACE_ENV_VAR})", flush=True)
+    print(f"[runtime] skills: {skill_note}", flush=True)
+
     workspace_str = str(ws_path)
     log_append = bool(args.dir and str(args.dir).strip())
     if args.no_resume:
