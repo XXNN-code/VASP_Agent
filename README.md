@@ -1,5 +1,7 @@
 # VASP Agent
 
+**English** · [中文](README.zh.md) · [Tutorial (EN / 中文)](TUTORIAL.md)
+
 This repository is the public companion repository for the manuscript:
 
 **VASP Agent: An Agentic Framework for Autonomous First-principles Calculations**
@@ -41,6 +43,14 @@ Changes, all confined to the entry point and its documentation:
    result is resolved once per process and passed through `cli_path`.
 4. **Documentation.** README gained a headless/CLI section describing the
    interactive REPL, session resume with `--dir`, and `--prompt` usage.
+5. **Pluggable agent backends.** The Claude Code coupling was isolated behind
+   `src/agent_backend.py`; `--agent-backend openai` runs a built-in tool loop on
+   any OpenAI-compatible endpoint and `--agent-backend command` drives any
+   external agent CLI. `claude` remains the default and behaves as before. See
+   [Agent backend](#agent-backend-claude-is-the-default-not-a-requirement).
+   The backend and the working directory are independent knobs: `--dir` selects
+   the workspace identically for all three. See
+   [Switching the working directory](#switching-the-working-directory-same-for-every-backend).
 
 Not changed: `src/scheduler`, `src/tool_wrapper`, the `.claude/skills` library,
 `webui/`, `experiments/`, and `data/`. Results remain reproducible against
@@ -91,6 +101,141 @@ cp .env.example .env
 Edit `.env` for the model endpoint and local scientific resources. VASP
 pseudopotentials are not redistributed; set `PMG_VASP_PSP_DIR` to a local
 licensed POTCAR library before running VASP tasks.
+
+## Agent backend: Claude is the default, not a requirement
+
+The runtime talks to an **agent backend**, not to Claude Code specifically.
+Three backends ship in `src/agent_backend.py`; pick one with
+`--agent-backend` or `VASP_AGENT_BACKEND`:
+
+| Backend | What runs the agent | Needs |
+| --- | --- | --- |
+| `claude` (default) | Claude Code CLI through `claude-agent-sdk` | `claude-agent-sdk` + the Claude Code CLI |
+| `openai` | Built-in tool-calling loop on any OpenAI-compatible `/chat/completions` endpoint | `openai` package + an API key |
+| `command` | Any external agent CLI (Codex, Gemini CLI, aider, your own script) | just that CLI |
+
+All three share the same skills (`.claude/skills`), the same system prompt, the
+same workspace layout and the same event log, so experiments stay comparable.
+Switching the backend never moves the workspace, and changing the workspace
+never changes the backend — see
+[Switching the working directory](#switching-the-working-directory-same-for-every-backend).
+
+```bash
+# 1. Claude Code (previous behaviour, unchanged)
+python main.py --dir runs/task1
+
+# 2. Any OpenAI-compatible model: DeepSeek, Qwen, Kimi, vLLM, Ollama, ...
+export VASP_AGENT_BACKEND=openai
+export LLM_API_BASE=https://api.deepseek.com/v1
+export LLM_API_KEY=sk-...
+export LLM_MODEL=deepseek-chat
+python main.py --dir runs/task1 --prompt "Relax Si and report the final energy"
+
+# 3. Any agent CLI: the prompt goes to stdin unless {prompt} is in the template
+export VASP_AGENT_BACKEND=command
+export VASP_AGENT_CLI_COMMAND="codex exec --skip-git-repo-check -"
+python main.py --dir runs/task1 --prompt "Same task, different agent"
+```
+
+### Switching the working directory (same for every backend)
+
+The backend decides **who runs the agent**; `--dir` decides **where it works**.
+The two are orthogonal: every backend accepts the same `--dir` forms, writes its
+files into the same workspace, and reads session state from that workspace.
+
+```bash
+# one directory, three interchangeable backends
+python main.py --dir /scratch/me/Si-relax
+VASP_AGENT_BACKEND=openai  python main.py --dir /scratch/me/Si-relax --prompt "Relax Si"
+VASP_AGENT_BACKEND=command python main.py --dir /scratch/me/Si-relax --prompt "Relax Si"
+```
+
+How `--dir` is resolved (identical in CLI and `--mode web`):
+
+| Form | Workspace becomes | When to use |
+| --- | --- | --- |
+| `--dir /scratch/me/Si-relax` | exactly that path | absolute path on scratch |
+| `cd /scratch/me/Si-relax && python .../main.py --dir .` | the current directory | HPC idiom, no path to type |
+| `--dir ./runs/foo`, `--dir ../other` | the relative path as given | neighbouring directories |
+| `--dir mytask` (single bare name) | `<code root>/runs/mytask` | legacy: keep runs under the checkout |
+| *(flag omitted)* | a fresh `<code root>/runs/<timestamp>` | throwaway experiments |
+
+Rules that hold for all three backends:
+
+- **An explicit `--dir` must already exist, including a bare name.** Only the
+  omitted case auto-creates a timestamped directory; `--dir mytask` does **not**
+  create `runs/mytask` for you, it fails with `Directory does not exist: ...
+  (create it first: mkdir -p ...)`.
+- **Reusing a directory resumes it, not restarts it.** `claude` resumes from the
+  session id found in `log.txt`; `openai` reloads `<workspace>/.agent_history.json`.
+  (`command` is stateless per turn: the files persist, the dialogue does not.)
+  `--no-resume` skips that native resume, but prior turns are still injected as text
+  from `log.jsonl`; to get a truly clean conversation in an existing directory, pass
+  `--no-resume --no-inject-persist`.
+- **`.env` is read from the code root, never from the workspace.** Moving to
+  scratch does not require copying API keys or endpoints; only the working
+  directory changes.
+- **One workspace = one history.** Two directories are two independent
+  conversations, which is what makes side-by-side backend comparisons on the same
+  task safe.
+- **Relative paths stay relative to the workspace.** `INCAR`, `OUTCAR`,
+  subdirectories, job scripts and the session logs (`log.jsonl`,
+  `conversation_turns.jsonl`) all land in `--dir`. For `command`, the child CLI is
+  spawned with `cwd=<workspace>` and `VASP_AGENT_WORKSPACE` exported, and
+  `{workspace}` in `VASP_AGENT_CLI_COMMAND` expands to the same path.
+
+See [HPC: code on `home`, computation on `scratch`](#hpc-code-on-home-computation-on-scratch)
+for the split between the code root (skills, `.env`, POTCAR library) and the
+session workspace.
+
+### `openai` backend
+
+It is a self-contained agent loop (`src/agent_backend.py` +
+`src/agent_tools.py`), not a proxy: the model is called directly, tool calls are
+executed locally, and results are fed back until the model stops. The tools it
+provides mirror the Claude Code surface used by the system prompt:
+
+`Bash` (with `run_in_background`), `TaskOutput`, `Read`, `Write`, `Edit`,
+`Glob`, `Grep`, `Skill`, `TodoWrite`, plus the project's own
+`setup_vasp_inputs` and literature-search tools.
+
+Configuration:
+
+| Variable | Fallback | Meaning |
+| --- | --- | --- |
+| `VASP_AGENT_BASE_URL` | `LLM_API_BASE` | OpenAI-compatible base URL (include `/v1` when the provider expects it) |
+| `VASP_AGENT_API_KEY` | `LLM_API_KEY` | API key |
+| `VASP_AGENT_MODEL` | `LLM_MODEL` | Model id |
+| `VASP_AGENT_MAX_STEPS` | `60` | Tool-call rounds per user turn |
+
+Conversation state is kept in `<workspace>/.agent_history.json`, so `--dir`
+resume works without a Claude session. Background jobs started with
+`Bash(run_in_background=true)` are terminated when the session closes.
+
+### `command` backend
+
+`VASP_AGENT_CLI_COMMAND` is a shell template: `{prompt}`, `{workspace}` and
+`{model}` are substituted. If the template has no `{prompt}`, the instruction is
+written to stdin. `VASP_AGENT_CLI_OUTPUT=jsonl` parses line-delimited JSON
+events (`assistant` / `message` / `result`) instead of treating stdout as text.
+
+The external CLI owns its own tools, so the in-process `setup_vasp_inputs` and
+search tools are **not** available in this mode; the workspace, skills and
+system prompt still are (skills are symlinked into the workspace).
+
+### Compatibility notes
+
+- `claude-agent-sdk` is now imported lazily. Running `--agent-backend openai`
+  or `command` on a machine without Claude Code installed works.
+- Message types were moved to `src/agent_messages.py` (same shapes as the SDK),
+  so the CLI printer, web UI, event log and scheduler no longer depend on SDK
+  classes. Logs written by any backend decode the same way.
+- `batch_runner.py` honours `VASP_AGENT_BACKEND` too (or `--agent-backend`).
+
+To add a fourth agent, subclass `AgentBackend` in `src/agent_backend.py`
+(`connect` / `query` / `receive_messages` / `interrupt` / `disconnect`), emit the
+messages from `src/agent_messages.py`, and register the class in `_BACKENDS`.
+Nothing else in the runtime needs to change.
 
 ## Running Tasks
 
@@ -164,7 +309,9 @@ python /home/you/VASP_Agent/main.py --dir .
 
 `--dir .` and `--dir "$PWD"` are equivalent; a bare name such as `--dir mytask` still
 means `<code root>/runs/mytask` (legacy behavior). `.env` is always read from the code
-root, so it does not need to be copied to scratch.
+root, so it does not need to be copied to scratch. This launch pattern is
+backend-independent: add `--agent-backend openai` or `command` and the agent still
+works inside the directory you are standing in.
 
 What the startup step does, and why each part matters:
 

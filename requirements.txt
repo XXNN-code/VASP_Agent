@@ -2,6 +2,8 @@
 # pip install -r requirements.txt
 
 # Agent and Web UI
+# claude-agent-sdk is only needed for the default `claude` backend.
+# The generic backends (`--agent-backend openai|command`) do not import it.
 claude-agent-sdk>=0.2.110
 python-dotenv>=1.0.0
 aiohttp>=3.9.0

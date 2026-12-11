@@ -1,5 +1,8 @@
 from .tool import duckduckgo_search_impl, visit_webpage_impl, google_search_impl, arxiv_search_impl, setup_vasp_inputs_impl, semanticscholar_search_impl
-from claude_agent_sdk import tool
+try:  # Claude Code's SDK provides the MCP tool decorator when installed
+    from claude_agent_sdk import tool
+except Exception:  # generic backends only need the same shape: name/description/input_schema/handler
+    from .agent_tools import tool
 from typing import Dict, Any, Optional
 
 # ==========================================

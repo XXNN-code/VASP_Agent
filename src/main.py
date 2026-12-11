@@ -3,7 +3,6 @@ import re
 import sys
 import asyncio
 import argparse
-import inspect
 import json
 import shutil
 import subprocess
@@ -17,13 +16,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from claude_agent_sdk import (
-    create_sdk_mcp_server, ClaudeAgentOptions, ClaudeSDKClient,
+from src.agent_messages import (
     AssistantMessage, ResultMessage, SystemMessage, TextBlock,
-    ThinkingBlock, ToolResultBlock, UserMessage,
+    ThinkingBlock, ToolResultBlock, UserMessage, StreamEvent,
     ProcessError,
 )
-from claude_agent_sdk.types import StreamEvent
+from src.agent_backend import (
+    AgentOptions,
+    create_agent_client,
+    resolve_backend_name,
+)
 from src.tool_wrapper import (
     setup_vasp_inputs_tool,
     duckduckgo_search_tool, google_search_tool, visit_webpage_tool, arxiv_search_tool,
@@ -301,15 +303,10 @@ def _stderr_indicates_missing_conversation(workspace: str, resume: str | None) -
     return f"No conversation found with session ID: {resume}" in text[-6000:]
 
 
-def _make_agent_options(**kwargs) -> ClaudeAgentOptions:
-    """Build options while tolerating older claude-agent-sdk versions."""
-    supported = inspect.signature(ClaudeAgentOptions).parameters
-    return ClaudeAgentOptions(**{k: v for k, v in kwargs.items() if k in supported})
-
-
 # ---------------------------------------------------------------------------
 # Claude Code CLI resolution: prefer a system-wide installation, install one
-# on demand, fall back to the SDK-bundled CLI only as a last resort.
+# on demand, fall back to the SDK-bundled CLI only as a last resort. This is
+# only used when the ``claude`` backend is selected.
 # ---------------------------------------------------------------------------
 
 CLAUDE_CLI_INSTALL_URL = "https://claude.ai/install.sh"
@@ -433,10 +430,11 @@ def build_options(
     persist_context: str | None = None,
     code_root: Path | str | None = None,
     add_dirs: list[str] | None = None,
-) -> ClaudeAgentOptions:
+) -> AgentOptions:
     root = Path(code_root).resolve() if code_root is not None else _RUNTIME_CODE_ROOT
     repo_root = str(root)
     extra_dirs = list(add_dirs) if add_dirs is not None else list(_RUNTIME_ADD_DIRS)
+    backend = resolve_backend_name()
     # Entry E1: session init only gives the model skill names with no description, so coverage cannot be judged.
     # Scan the frontmatter here and append it to the system prompt, so "check whether a skill covers this" has something to go on.
     skill_catalog = format_skill_catalog(load_skill_catalog(repo_root))
@@ -446,43 +444,35 @@ def build_options(
         persist_block = f"""
 
 ---
-## LOCAL PERSISTED DIALOGUE (injected; new Claude Code session)
-The following was saved by VASP Agent to `{PERSIST_FILENAME}` under this workspace. It is **local text recovery**, not a Claude server-side session. **Continue the user's task** (materials / VASP) coherently from this history.
+## LOCAL PERSISTED DIALOGUE (injected; new agent session)
+The following was saved by VASP Agent to `{PERSIST_FILENAME}` under this workspace. It is **local text recovery**, not a server-side session. **Continue the user's task** (materials / VASP) coherently from this history.
 ---
 {persist_context.strip()}
 """
-    mcp_name = "vasp_agent"
-    mcp_server = create_sdk_mcp_server(
-        name=mcp_name,
-        tools=[
-            setup_vasp_inputs_tool(workspace),
-            duckduckgo_search_tool(),
-            google_search_tool(),
-            visit_webpage_tool(),
-            arxiv_search_tool(),
-            semanticscholar_search_tool(),
-        ],
-    )
-    _stderr_first = True
+    tools = [
+        setup_vasp_inputs_tool(workspace),
+        duckduckgo_search_tool(),
+        google_search_tool(),
+        visit_webpage_tool(),
+        arxiv_search_tool(),
+        semanticscholar_search_tool(),
+    ]
 
-    def _cli_stderr(line: str) -> None:
-        """Forward the Claude Code CLI stderr to help debug "exit code 1 / Check stderr" errors."""
-        nonlocal _stderr_first
-        print(f"[claude-code] {line}", file=sys.stderr, flush=True)
-        err_path = Path(workspace) / CLAUDE_STDERR_LOG
-        try:
-            with err_path.open("w" if _stderr_first else "a", encoding="utf-8") as ef:
-                ef.write(line + "\n")
-            _stderr_first = False
-        except OSError:
-            pass
+    # The model name is determined by resolve_llm_endpoint for the claude
+    # backend (it may be a bridged id), and by the generic backend's own
+    # variables otherwise.
+    if backend == "claude":
+        model_name = os.environ.get("CLAUDE_CODE_MODEL") or None
+    else:
+        model_name = (
+            os.environ.get("VASP_AGENT_MODEL")
+            or os.environ.get("LLM_MODEL")
+            or None
+        )
 
-    # The model name is determined by resolve_llm_endpoint and written to the environment; upstream variables are not parsed again here.
-    model_name = os.environ.get("CLAUDE_CODE_MODEL") or None
-
-    # Prefer a system-wide Claude Code CLI (installed on demand if missing);
-    # resolve_claude_cli() returns None to let the SDK use its bundled CLI.
-    cli_path = resolve_claude_cli()
+    # Claude Code CLI is resolved/installed on demand only for the claude backend;
+    # the generic backends must not trigger a Claude download.
+    cli_path = resolve_claude_cli() if backend == "claude" else None
 
     # Only tell the model that `.claude/...` works from the workspace when a link is actually in place.
     if (Path(workspace) / SKILLS_REL).exists():
@@ -496,16 +486,15 @@ The following was saved by VASP Agent to `{PERSIST_FILENAME}` under this workspa
             f"`{repo_root}/.claude/...` and never assume `.claude/...` resolves from the workspace."
         )
 
-    return _make_agent_options(
-        cwd=workspace,
+    return AgentOptions(
+        workspace=str(Path(workspace).resolve()),
+        code_root=repo_root,
         resume=resume,
-        add_dirs=extra_dirs or None,
-        setting_sources=["project"],
-        permission_mode="bypassPermissions",
-        stderr=_cli_stderr,
+        add_dirs=extra_dirs,
         model=model_name,
-        cli_path=cli_path,
-        enable_file_checkpointing=True,
+        tools=tools,
+        backend=backend,
+        extra={"cli_path": cli_path},
         system_prompt=f"""Your workspace directory is: {workspace}
 All VASP input/output files should be read from and written to this directory.
 
@@ -636,16 +625,6 @@ ITERATIVE EXECUTION RULE: When performing parameter sweeps or convergence tests,
 
 POTCAR SELECTION RULE: Use the pymatgen / Materials Project **recommended** pseudopotential for each element. For transition metals, alkali, alkaline-earth and many heavy elements this is the semi-core variant (e.g., Ti_pv, Fe_pv, Mn_pv, Cr_pv, Ni_pv, Li_sv, Ba_sv, Ca_sv, Na_pv, Sn_d, Pb_d), NOT the bare standard potential. `setup_vasp_inputs` applies this recommended mapping automatically. Do NOT downgrade to the fewest-valence-electron standard version to save computational cost: doing so shifts the total-energy reference (making energies incomparable with reference/benchmark data) and loses accuracy where semi-core states matter. Only deviate from the recommended choice if the user explicitly requests it, and then pass the exact element-to-POTCAR map via `potcar_overrides` (for example `{{"Cr": "Cr_pv"}}`). If `setup_vasp_inputs` rejects the override, stop and report the error instead of bypassing the tool.
 {persist_block}""",
-        mcp_servers={mcp_name: mcp_server},
-        allowed_tools=[
-            "Skill",
-            f"mcp__{mcp_name}__setup_vasp_inputs",
-            f"mcp__{mcp_name}__duckduckgo_search",
-            f"mcp__{mcp_name}__google_search",
-            f"mcp__{mcp_name}__visit_webpage",
-            f"mcp__{mcp_name}__arxiv_search",
-            f"mcp__{mcp_name}__semanticscholar_search",
-        ],
     )
 
 
@@ -722,7 +701,7 @@ def _dispatch_message_to_cli(msg: Any) -> None:
 
 
 async def _cli_sdk_receive_loop(
-    client: ClaudeSDKClient,
+    client: Any,
     log_file,
     workspace: str,
     persist_state: dict[str, Any],
@@ -820,7 +799,7 @@ async def _run_consolidation_session(workspace: str, prompt: str, log_file) -> N
     so a separate clean session is opened whose input is just the digest path and the consolidation instruction.
     """
     options = build_options(workspace, resume=None, persist_context=None)
-    async with ClaudeSDKClient(options=options) as fresh:
+    async with create_agent_client(options=options) as fresh:
         await fresh.query(prompt)
         async for msg in fresh.receive_response():
             _append_sdk_log_line(log_file, msg)
@@ -828,7 +807,7 @@ async def _run_consolidation_session(workspace: str, prompt: str, log_file) -> N
 
 
 async def cli_agent_loop(
-    client: ClaudeSDKClient,
+    client: Any,
     log_file,
     workspace: str,
     scheduler: AgentScheduler,
@@ -893,7 +872,7 @@ async def cli_agent_loop(
 
 
 async def _run_prompt_once(
-    client: ClaudeSDKClient,
+    client: Any,
     log_file,
     workspace: str,
     scheduler: AgentScheduler,
@@ -963,7 +942,7 @@ async def cli_main(
     store = SchedulerStateStore(workspace)
     try:
         try:
-            async with ClaudeSDKClient(
+            async with create_agent_client(
                 options=build_options(workspace, resume=resume, persist_context=persist_context),
             ) as client:
                 scheduler = AgentScheduler(client, store, TaskRegistry(store))
@@ -972,6 +951,8 @@ async def cli_main(
                 else:
                     await cli_agent_loop(client, log_file, workspace, scheduler)
         except ProcessError:
+            if resolve_backend_name() != "claude":
+                raise
             _print_process_error_help(workspace, resume)
             if not _stderr_indicates_missing_conversation(workspace, resume):
                 raise
@@ -986,7 +967,7 @@ async def cli_main(
             )
             fallback_context = load_persist_context_for_prompt(ws)
             try:
-                async with ClaudeSDKClient(
+                async with create_agent_client(
                     options=build_options(workspace, resume=None, persist_context=fallback_context),
                 ) as client:
                     scheduler = AgentScheduler(client, store, TaskRegistry(store))
@@ -1262,7 +1243,7 @@ class WorkspaceRuntime:
         self.sender = _SessionSender(ui, self.agent_session_id)
         self.log_file = None
         self.store: SchedulerStateStore | None = None
-        self.client: ClaudeSDKClient | None = None
+        self.client: Any | None = None
         self.scheduler: AgentScheduler | None = None
         self.session_state: dict[str, Any] = {
             "busy": False,
@@ -1277,7 +1258,7 @@ class WorkspaceRuntime:
 
     async def start(self) -> None:
         # The same session may be selected by two browser tabs at once, and two _ws_handler coroutines would enter here
-        # concurrently, producing two ClaudeSDKClients, two receive loops, and two handles writing the same log.
+        # concurrently, producing two clients, two receive loops, and two handles writing the same log.
         async with self._start_lock:
             if self.started:
                 return
@@ -1321,7 +1302,7 @@ class WorkspaceRuntime:
         # Each web session may host a different workspace, so skill visibility is resolved per
         # workspace here instead of relying on the value pinned for the initial one.
         session_add_dirs, _ = plan_skill_visibility(self.workspace, _RUNTIME_CODE_ROOT)
-        self.client = ClaudeSDKClient(
+        self.client = create_agent_client(
             options=build_options(
                 str(self.workspace),
                 resume=resume,
@@ -1332,6 +1313,9 @@ class WorkspaceRuntime:
         try:
             await self.client.connect()
         except ProcessError:
+            if resolve_backend_name() != "claude":
+                self.index.update_runtime_state(self.agent_session_id, status="error")
+                raise
             _print_process_error_help(str(self.workspace), resume)
             if not _stderr_indicates_missing_conversation(str(self.workspace), resume):
                 self.index.update_runtime_state(self.agent_session_id, status="error")
@@ -1351,7 +1335,7 @@ class WorkspaceRuntime:
                 }
             )
             persist_context = load_persist_context_for_prompt(self.workspace)
-            self.client = ClaudeSDKClient(
+            self.client = create_agent_client(
                 options=build_options(
                     str(self.workspace),
                     resume=None,
@@ -1904,6 +1888,17 @@ def parse_args() -> argparse.Namespace:
         help=f"Web port (web mode only, default {WEB_PORT})",
     )
     parser.add_argument(
+        "--agent-backend",
+        choices=["claude", "openai", "command"],
+        default=None,
+        metavar="NAME",
+        help=(
+            "Which agent backend to use (default: VASP_AGENT_BACKEND or 'claude'). "
+            "'claude' = Claude Code CLI; 'openai' = built-in tool loop on any OpenAI-compatible endpoint; "
+            "'command' = any external agent CLI via VASP_AGENT_CLI_COMMAND"
+        ),
+    )
+    parser.add_argument(
         "--api-base",
         type=str,
         default=None,
@@ -1957,14 +1952,44 @@ def main() -> None:
     if args.mode == "web" and args.prompt:
         print("Error: --prompt only applies to CLI mode (default). Drop --mode web or drop --prompt.", file=sys.stderr)
         sys.exit(2)
-    resolve_claude_cli()  # locate / install Claude Code CLI once, before any session starts
-    endpoint = resolve_llm_endpoint(
-        api_base=args.api_base,
-        api_key=args.api_key,
-        model=args.model,
-        force_litellm=args.force_litellm,
-    )
-    print(f"[llm] {endpoint.describe()}", flush=True)
+
+    try:
+        backend = resolve_backend_name(args.agent_backend)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
+    os.environ["VASP_AGENT_BACKEND"] = backend
+    print(f"[agent] backend: {backend}", flush=True)
+
+    if backend == "claude":
+        resolve_claude_cli()  # locate / install Claude Code CLI once, before any session starts
+        endpoint = resolve_llm_endpoint(
+            api_base=args.api_base,
+            api_key=args.api_key,
+            model=args.model,
+            force_litellm=args.force_litellm,
+        )
+        print(f"[llm] {endpoint.describe()}", flush=True)
+    else:
+        # Generic backends talk to the upstream directly; no Anthropic bridge is needed.
+        if args.model:
+            os.environ["LLM_MODEL"] = args.model
+            os.environ.setdefault("VASP_AGENT_MODEL", args.model)
+        if args.api_base:
+            os.environ["LLM_API_BASE"] = args.api_base
+        if args.api_key:
+            os.environ["LLM_API_KEY"] = args.api_key
+        if backend == "openai":
+            print(
+                f"[llm] generic OpenAI-compatible endpoint: model={os.environ.get('VASP_AGENT_MODEL') or os.environ.get('LLM_MODEL') or '(unset)'} "
+                f"base={os.environ.get('VASP_AGENT_BASE_URL') or os.environ.get('LLM_API_BASE') or '(unset)'}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[llm] external agent CLI: {os.environ.get('VASP_AGENT_CLI_COMMAND') or '(VASP_AGENT_CLI_COMMAND unset)'}",
+                flush=True,
+            )
     try:
         ws_path, resume = resolve_workspace(args.dir)
     except ValueError as e:
@@ -1988,20 +2013,28 @@ def main() -> None:
     if not args.no_inject_persist and resume is None:
         persist_context = load_persist_context_for_prompt(ws_path)
 
-    if args.mode == "web":
-        asyncio.run(
-            web_main(workspace_str, resume, log_append, args.port, persist_context=persist_context),
-        )
-    else:
-        asyncio.run(
-            cli_main(
-                workspace_str,
-                resume,
-                log_append,
-                persist_context=persist_context,
-                first_prompt=args.prompt,
-            ),
-        )
+    try:
+        if args.mode == "web":
+            asyncio.run(
+                web_main(workspace_str, resume, log_append, args.port, persist_context=persist_context),
+            )
+        else:
+            asyncio.run(
+                cli_main(
+                    workspace_str,
+                    resume,
+                    log_append,
+                    persist_context=persist_context,
+                    first_prompt=args.prompt,
+                ),
+            )
+    except ProcessError as exc:
+        if backend == "claude":
+            raise
+        # Generic backends report configuration/dependency problems in one line
+        # instead of a traceback.
+        print(f"[agent] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

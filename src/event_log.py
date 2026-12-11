@@ -24,7 +24,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-import claude_agent_sdk.types as _sdk_types
+try:  # optional: the runtime no longer requires Claude Code to be installed
+    import claude_agent_sdk.types as _sdk_types
+except Exception:  # pragma: no cover
+    _sdk_types = None
 
 LOG_FILENAME = "log.jsonl"
 LEGACY_LOG_FILENAME = "log.txt"
@@ -37,7 +40,19 @@ SDK_TYPES: dict[str, type] = {
     name: obj
     for name, obj in vars(_sdk_types).items()
     if inspect.isclass(obj) and dataclasses.is_dataclass(obj)
-}
+} if _sdk_types is not None else {}
+
+# Backend-neutral message types (src/agent_messages.py). Merged last so that a
+# log written by any backend decodes into the classes the UI actually checks.
+import src.agent_messages as _agent_messages  # noqa: E402
+
+SDK_TYPES.update(
+    {
+        name: obj
+        for name, obj in vars(_agent_messages).items()
+        if inspect.isclass(obj) and dataclasses.is_dataclass(obj)
+    }
+)
 
 TYPE_KEY = "__type__"
 

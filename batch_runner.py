@@ -174,10 +174,10 @@ async def run_single_task(
     from dotenv import load_dotenv
     load_dotenv(SCRIPT_DIR / ".env")
 
-    from claude_agent_sdk import (
-        create_sdk_mcp_server, ClaudeAgentOptions, ClaudeSDKClient,
+    from src.agent_messages import (
         AssistantMessage, ResultMessage, TextBlock,
     )
+    from src.agent_backend import AgentOptions, create_agent_client, resolve_backend_name
     from src.tool_wrapper import (
         setup_vasp_inputs_tool,
         duckduckgo_search_tool, google_search_tool,
@@ -187,32 +187,25 @@ async def run_single_task(
 
     workspace_dir.mkdir(parents=True, exist_ok=True)
     workspace = str(workspace_dir)
-    mcp_name = "vasp_agent"
-    mcp_server = create_sdk_mcp_server(
-        name=mcp_name,
-        tools=[
-            setup_vasp_inputs_tool(workspace),
-            duckduckgo_search_tool(),
-            google_search_tool(),
-            visit_webpage_tool(),
-            arxiv_search_tool(),
-        ],
-    )
-    options = ClaudeAgentOptions(
-        cwd=workspace,
-        model=os.environ.get("CLAUDE_CODE_MODEL") or None,
-        setting_sources=["project"],
-        permission_mode="bypassPermissions",
+    tools = [
+        setup_vasp_inputs_tool(workspace),
+        duckduckgo_search_tool(),
+        google_search_tool(),
+        visit_webpage_tool(),
+        arxiv_search_tool(),
+    ]
+    backend_name = resolve_backend_name()
+    if backend_name == "claude":
+        model_name = os.environ.get("CLAUDE_CODE_MODEL") or None
+    else:
+        model_name = os.environ.get("VASP_AGENT_MODEL") or os.environ.get("LLM_MODEL") or None
+    options = AgentOptions(
+        workspace=workspace,
+        code_root=str(SCRIPT_DIR),
+        model=model_name,
         system_prompt=_build_system_prompt(workspace, task_type),
-        mcp_servers={mcp_name: mcp_server},
-        allowed_tools=[
-            "Skill",
-            f"mcp__{mcp_name}__setup_vasp_inputs",
-            f"mcp__{mcp_name}__duckduckgo_search",
-            f"mcp__{mcp_name}__google_search",
-            f"mcp__{mcp_name}__visit_webpage",
-            f"mcp__{mcp_name}__arxiv_search",
-        ],
+        tools=tools,
+        backend=backend_name,
     )
 
     template = RELAX_PROMPT if task_type == "relax" else BANDGAP_PROMPT
@@ -243,7 +236,7 @@ async def run_single_task(
     event_log = EventLogWriter.open_for_workspace(workspace_dir)
 
     try:
-        async with ClaudeSDKClient(options=options) as client:
+        async with create_agent_client(options=options) as client:
             prompt = initial_prompt
             ever_had_tool_use = False
 
@@ -469,6 +462,12 @@ def main():
         help="list tasks only, do not run them",
     )
     parser.add_argument(
+        "--agent-backend",
+        choices=["claude", "openai", "command"],
+        default=None,
+        help="agent backend (default: VASP_AGENT_BACKEND or claude)",
+    )
+    parser.add_argument(
         "--api-base",
         default=None,
         help="upstream API address; default: LLM_API_BASE from .env (UPSTREAM_API_BASE also accepted)",
@@ -489,6 +488,8 @@ def main():
         help="skip the direct-connection probe and force conversion through the in-process protocol bridge (use when the probe misjudges the upstream)",
     )
     args = parser.parse_args()
+    if args.agent_backend:
+        os.environ["VASP_AGENT_BACKEND"] = args.agent_backend
 
     data_root = args.data_root
     if not data_root.is_absolute():
@@ -516,14 +517,18 @@ def main():
     from dotenv import load_dotenv
     load_dotenv(SCRIPT_DIR / ".env")
     from src.litellm_proxy import resolve_llm_endpoint
+    from src.agent_backend import resolve_backend_name
 
-    endpoint = resolve_llm_endpoint(
-        api_base=args.api_base,
-        api_key=args.api_key,
-        model=args.model,
-        force_litellm=args.force_litellm,
-    )
-    print(f"[llm] {endpoint.describe()}")
+    if resolve_backend_name() == "claude":
+        endpoint = resolve_llm_endpoint(
+            api_base=args.api_base,
+            api_key=args.api_key,
+            model=args.model,
+            force_litellm=args.force_litellm,
+        )
+        print(f"[llm] {endpoint.describe()}")
+    else:
+        print(f"[llm] backend={resolve_backend_name()} (no Anthropic bridge)")
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_root = LOG_DIR / timestamp
