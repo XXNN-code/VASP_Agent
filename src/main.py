@@ -1963,13 +1963,32 @@ def main() -> None:
 
     if backend == "claude":
         resolve_claude_cli()  # locate / install Claude Code CLI once, before any session starts
-        endpoint = resolve_llm_endpoint(
-            api_base=args.api_base,
-            api_key=args.api_key,
-            model=args.model,
-            force_litellm=args.force_litellm,
+        has_upstream = bool(
+            args.api_base
+            or args.api_key
+            or os.environ.get("LLM_API_BASE")
+            or os.environ.get("LLM_API_KEY")
+            or os.environ.get("UPSTREAM_API_BASE")
+            or os.environ.get("UPSTREAM_API_KEY")
         )
-        print(f"[llm] {endpoint.describe()}", flush=True)
+        if has_upstream:
+            # Project supplies the upstream itself (probe + optional protocol bridge).
+            endpoint = resolve_llm_endpoint(
+                api_base=args.api_base,
+                api_key=args.api_key,
+                model=args.model,
+                force_litellm=args.force_litellm,
+            )
+            print(f"[llm] {endpoint.describe()}", flush=True)
+        else:
+            # No upstream config in this project: the backend agent owns its own
+            # credentials/model (e.g. ~/.claude settings). Any pre-configured
+            # agent can be called without touching this repo's .env.
+            print(
+                "[llm] no upstream config in this project; the claude backend uses its own "
+                "configured credentials (agent-side settings)",
+                flush=True,
+            )
     else:
         # Generic backends talk to the upstream directly; no Anthropic bridge is needed.
         if args.model:
