@@ -29,11 +29,11 @@
 
 **English** — You need Python 3.10, a VASP executable on `PATH` (or configured via
 `.env`), and a licensed POTCAR library. POTCAR files are **not** shipped with this
-repository. You also need credentials for whichever model you plan to use: an
-Anthropic/Claude Code login for the default backend, or any OpenAI-compatible API
-key for the `openai` backend.
+repository. Model credentials live with the **backend agent**: a configured Claude
+Code CLI or external agent CLI works with **no** API config in this project; only
+the `openai` backend needs an OpenAI-compatible API key here.
 
-**中文** — 你需要 Python 3.10、一个在 `PATH` 上（或通过 `.env` 配置）的 VASP 可执行文件，以及一份已授权的 POTCAR 库。POTCAR **不随仓库分发**。此外还要准备模型的凭证：默认后端需要 Anthropic / Claude Code 登录态，`openai` 后端需要一个任意 OpenAI 兼容服务的 API key。
+**中文** — 你需要 Python 3.10、一个在 `PATH` 上（或通过 `.env` 配置）的 VASP 可执行文件，以及一份已授权的 POTCAR 库。POTCAR **不随仓库分发**。模型凭证跟着**后端 agent** 走：配置好的 Claude Code CLI 或外部 agent CLI 在本项目里**零** API 配置即可运行；只有 `openai` 后端才需要在本项目里提供 OpenAI 兼容的 API key。
 
 ```text
 python >= 3.10   |   vasp_std on PATH   |   PMG_VASP_PSP_DIR   |   model credentials
@@ -71,12 +71,13 @@ Code CLI entirely (`claude-agent-sdk` is imported lazily).
 ## 2. Configure the model endpoint / 配置模型端点
 
 **English** — `.env` lives in the **code root** (the checkout), not in the working
-directory. Two blocks matter: the model endpoint, and the VASP/POTCAR paths.
+directory. Two blocks matter: the model endpoint (optional — skip the whole block
+if your backend agent carries its own credentials), and the VASP/POTCAR paths.
 
-**中文** — `.env` 放在**代码根目录**（代码检出）里，不是放在工作目录里。其中有两块内容关键：模型端点，以及 VASP / POTCAR 路径。
+**中文** — `.env` 放在**代码根目录**（代码检出）里，不是放在工作目录里。其中有两块内容关键：模型端点（可选——后端 agent 已自带凭证时整块跳过），以及 VASP / POTCAR 路径。
 
 ```bash
-# --- model endpoint (used by all backends) ---
+# --- model endpoint (optional: only when this project supplies the upstream) ---
 LLM_API_BASE=https://api.deepseek.com/v1
 LLM_API_KEY=sk-xxxxxxxx
 LLM_MODEL=deepseek-chat
@@ -427,7 +428,7 @@ echo "$out" | grep -q "\[runtime\] workspace: $(pwd -P)" && echo "workspace OK"
 | `Directory does not exist: ... (create it first: mkdir -p ...)` | explicit `--dir` is never auto-created / 显式 `--dir` 不自动创建 | `mkdir -p <path>` first / 先建目录 |
 | `argument --agent-backend: invalid choice: 'foo'` | only `claude`, `openai`, `command` exist / 只有这三个后端 | fix the spelling / 改正拼写 |
 | `openai backend needs an API key: set LLM_API_KEY (or VASP_AGENT_API_KEY) in .env` | key not exported / key 未设置 | export it, or put it in `.env` / 导出或写进 `.env` |
-| `[llm] Missing upstream configuration...`（claude） | no endpoint for the Claude path / Claude 路径缺端点 | set `LLM_API_BASE` + `LLM_API_KEY` / 补上这两个变量 |
+| claude backend fails auth without project config / claude 后端未配项目内凭证就报鉴权错 | the backend agent itself is not configured / agent 自身没配好 | configure the agent on its side (`claude` login / `~/.claude`), or set `LLM_API_BASE` + `LLM_API_KEY` here / 在 agent 侧完成配置，或在本项目补上这两个变量 |
 | Model replies but never touches files / 模型只说话不动手 | model lacks function calling, or `setup_vasp_inputs` unavailable in `command` mode / 模型不支持工具调用，或 `command` 模式无内置工具 | switch model, or use `openai` backend / 换模型或改用 `openai` 后端 |
 | `Skill` tool fails inside scratch / 在 scratch 里 `Skill` 报错 | skills link missing (read-only workspace) / 软链创建失败（目录只读） | check the `[runtime] skills:` line; use `--no-skill-link` / 看该行输出，或用该参数 |
 | Same prompt, different answers after a "fresh" run / 以为重开却延续了旧上下文 | `--no-resume` alone still injects history / 只加 `--no-resume` 仍注入历史 | add `--no-inject-persist` / 加上该参数 |

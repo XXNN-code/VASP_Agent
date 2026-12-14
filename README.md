@@ -98,9 +98,15 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` for the model endpoint and local scientific resources. VASP
+Edit `.env` for local scientific resources. VASP
 pseudopotentials are not redistributed; set `PMG_VASP_PSP_DIR` to a local
 licensed POTCAR library before running VASP tasks.
+
+**The model endpoint block is optional.** If your backend agent is already
+configured elsewhere — the Claude Code CLI with its own login/settings, or an
+external CLI with its own config — leave `LLM_API_BASE` / `LLM_API_KEY` unset
+and the project calls that agent as-is. Only set them when this project itself
+must supply the upstream (e.g. the `openai` backend).
 
 ## Agent backend: Claude is the default, not a requirement
 

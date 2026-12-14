@@ -68,7 +68,9 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-编辑 `.env`，配置模型端点与本地科学计算资源。VASP 赝势不随仓库分发；运行 VASP 任务前，请把 `PMG_VASP_PSP_DIR` 指向本地已授权的 POTCAR 库。
+编辑 `.env`，配置本地科学计算资源。VASP 赝势不随仓库分发；运行 VASP 任务前，请把 `PMG_VASP_PSP_DIR` 指向本地已授权的 POTCAR 库。
+
+**模型端点一节可以整段不填。** 只要你的后端 agent 已经在别处配好——Claude Code CLI 自带的登录/设置，或外部 CLI 自己的配置——就把 `LLM_API_BASE` / `LLM_API_KEY` 留空，本项目直接调用这个已配置好的 agent。只有需要**本项目自己**提供上游时（如 `openai` 后端）才需要设置。
 
 ## Agent 后端：Claude 只是默认值，不是硬性依赖
 
